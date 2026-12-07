@@ -287,11 +287,16 @@ async function study() {
 // Claude describes and tags each picture once (it.aiDesc, it.aiTags; it.aiDescT — the thumbnail described), Voyage
 // makes its vector; 6 pictures per request. A pass costing more than AUTO_USD waits for «Начать» in the AI pill.
 const CLOUD_V = 'claude-1', AUTO_USD = 0.05;
-const needsDesc = (it) => !!C.claudeKey() && studyable(it) && (it.aiTagsV !== CLOUD_V || it.aiDescT !== it.thumb);
+const needsDesc = (it) => C.hasDescriber() && studyable(it) && (it.aiTagsV !== CLOUD_V || it.aiDescT !== it.thumb);
 const needsVec = (it) => C.hasVoyage() && needs(it);
 const cloudTodo = () => S.items.filter((it) => needsDesc(it) || needsVec(it));
-let approved = 0;
-export function approveCloud() { approved = (AI.confirm ? AI.confirm.usd : 0) * 1.2 + 0.01; AI.confirm = null; AI.paused = prefs.paused = false; keepPrefs(); emit(); study(); }
+let approved = 0, approvedCustom = null;
+export function approveCloud() {
+  if (!AI.confirm) return;
+  approved = AI.confirm.usd * 1.2 + 0.01;
+  approvedCustom = AI.confirm.endpoint ? { endpoint: AI.confirm.endpoint, remaining: AI.confirm.descriptions } : null;
+  AI.confirm = null; AI.paused = prefs.paused = false; keepPrefs(); emit(); study();
+}
 export function declineCloud() { AI.confirm = null; setPaused(true); }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const autoName = () => !!settings.aiAutoName;
@@ -304,15 +309,21 @@ async function studyCloud() {
     const queue = cloudTodo().sort((a, b) => b.added - a.added);
     AI.done = S.items.filter((it) => studyable(it) && !needsDesc(it) && !needsVec(it)).length;
     AI.todo = queue.length;
-    if (!queue.length) { AI.confirm = null; approved = 0; return; }
-    const cost = C.estimate(queue.filter(needsDesc).length, queue.filter(needsVec).length);
-    if (cost > AUTO_USD && cost > approved) { AI.confirm = { n: queue.length, usd: cost }; return; }
+    if (!queue.length) { AI.confirm = null; approved = 0; approvedCustom = null; return; }
+    if (AI.paused) return;
+    const descriptions = queue.filter(needsDesc).length;
+    const endpoint = C.customVision() && descriptions ? C.visionEndpoint(C.cloudPrefs().visionBase)?.href || '' : '';
+    const cost = C.estimate(descriptions, queue.filter(needsVec).length);
+    if ((endpoint && (endpoint !== approvedCustom?.endpoint || descriptions > approvedCustom.remaining)) || (cost > AUTO_USD && cost > approved)) {
+      AI.confirm = { n: queue.length, usd: cost, endpoint, descriptions }; return;
+    }
     AI.confirm = null; emit();
     const t0 = Date.now();
     let n0 = 0;
-    for (let i = 0; i < queue.length; i += C.PER_REQUEST) {
+    const batch = endpoint ? 1 : C.PER_REQUEST;
+    for (let i = 0; i < queue.length; i += batch) {
       if (AI.paused || AI.status !== 'ready' || my !== gen) return;
-      const part = queue.slice(i, i + C.PER_REQUEST).filter((it) => needsDesc(it) || needsVec(it));
+      const part = queue.slice(i, i + batch).filter((it) => needsDesc(it) || needsVec(it));
       if (!part.length) continue;
       const pics = new Map();
       for (const it of part) {
@@ -323,8 +334,11 @@ async function studyCloud() {
       }
       const wantD = part.filter((it) => pics.has(it) && needsDesc(it)), wantV = part.filter((it) => pics.has(it) && needsVec(it));
       try {
+        if (my !== gen || AI.paused) return;
         if (wantD.length) {
           const out = await C.describe(wantD.map((it) => pics.get(it)));
+          if (my !== gen) return;
+          if (endpoint) approvedCustom.remaining -= wantD.length;
           wantD.forEach((it, k) => {
             const o = out[k];
             it.aiDesc = o.desc;
@@ -342,11 +356,14 @@ async function studyCloud() {
         }
         if (wantV.length) {
           const vs = await C.embedPictures(wantV.map((it) => pics.get(it)));
+          if (my !== gen) return;
           wantV.forEach((it, k) => { if (vs[k]) { vecs.set(it.id, vs[k]); srcOf[it.id] = it.thumb; } });
           order = null;
         }
       } catch (e) {
-        if (e.status === 429) { await wait(60000); i -= C.PER_REQUEST; continue; } // too fast: the same pictures again in a minute
+        if (my !== gen) return;
+        if (e.status === 429) { await wait(60000); i -= batch; continue; } // too fast: the same pictures again in a minute
+        approvedCustom = null;
         fail('API: ' + ((e && e.message) || String(e)));
         return;
       }
@@ -356,6 +373,7 @@ async function studyCloud() {
       emit();
     }
     approved = 0;
+    approvedCustom = null;
   } finally {
     running = false;
     saveVectors();
@@ -363,6 +381,7 @@ async function studyCloud() {
     if (renamed) import('../ui/dialogs.js').then((d) => d.toast(`ИИ назвал по-английски: ${renamed} — у картинок с именами вроде IMG_2034`, 4000));
     if (AI.status === 'ready') AI.todo = cloudTodo().length;
     emit();
+    if (my !== gen && AI.status === 'ready' && !AI.paused) study();
   }
 }
 
@@ -481,7 +500,8 @@ async function start() {
   AI.error = '';
   try {
     if (cloud()) {
-      if (!C.claudeKey() && !C.hasVoyage()) throw new Error('нужен ключ Anthropic или Voyage — Настройки › «ИИ»');
+      if (C.customVision() && !C.hasDescriber()) throw new Error('Укажите адрес API и модель для описаний');
+      if (!C.hasDescriber() && !C.hasVoyage()) throw new Error('нужен ключ Anthropic или Voyage — Настройки › «ИИ»');
       AI.device = 'api';
       await loadVectors();
       if (my !== gen) throw new Error('выключено');
@@ -495,7 +515,15 @@ async function start() {
     if (my !== gen) throw new Error('выключено');
     AI.status = 'loading'; emit();
     if (!worker) startWorker();
-    const r = await call({ type: 'init', urls, gpu: true });
+    const loadingWorker = worker;
+    let r;
+    try {
+      r = await loadingWorker.call({ type: 'init', urls, gpu: true });
+    } catch (e) {
+      // The vision session can already be resident when the text session fails.
+      if (worker === loadingWorker) { loadingWorker.terminate(); worker = null; }
+      throw e;
+    }
     if (my !== gen) throw new Error('выключено');
     AI.device = r.device;
     await loadVectors();
@@ -514,6 +542,7 @@ async function start() {
 }
 export async function turnOff() {
   prefs.on = false; keepPrefs();
+  approved = 0; approvedCustom = null;
   if (dlAbort) dlAbort.abort(); // a download in progress stops (its .part stays for a later resume)
   gen++;
   // what was waiting for the worker fails now, so a start in progress ends instead of hanging

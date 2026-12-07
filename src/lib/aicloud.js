@@ -12,6 +12,8 @@ import { assetUrl } from './library.js';
 import { readPref, writePref } from './prefs.js';
 import { lang } from './i18n.js';
 import { DEC } from '../util.js';
+import { visionEndpoint, visionItems, visionRequest } from './visionapi.js';
+export { visionEndpoint } from './visionapi.js';
 const OUT = () => (lang === 'en' ? 'по-английски' : 'по-русски');
 
 export const TAG_MODELS = [
@@ -24,33 +26,40 @@ export const VOYAGE = { id: 'voyage-multimodal-3', dim: 1024, price: 0.12 };
 const SIDE = 512, PER_CALL = 6;
 
 const STORE = 'perch.aicloud';
-export const cloudPrefs = () => readPref(STORE, { voyageKey: '', tagModel: TAG_MODELS[0].id });
+export const cloudPrefs = () => readPref(STORE, { voyageKey: '', tagModel: TAG_MODELS[0].id, provider: 'claude', visionBase: '', visionModel: '', visionKey: '' });
 export const setCloudPrefs = (p) => writePref(STORE, { ...cloudPrefs(), ...p });
 export const claudeKey = () => iconPrefs().key;
+export const customVision = () => cloudPrefs().provider === 'compatible';
+export const hasDescriber = () => {
+  const p = cloudPrefs();
+  return p.provider === 'compatible' ? !!(visionEndpoint(p.visionBase) && p.visionModel.trim()) : !!claudeKey();
+};
 export const hasVoyage = () => !!cloudPrefs().voyageKey;
 
 // ≈ cost of describing n pictures (and embedding them, with Voyage): a 512×384 copy is ~262 image tokens for Claude
 // (w·h/750), the instructions shared by 6 pictures, ~70 tokens of answer each; Voyage counts 560 pixels as a token
 export function estimate(nDescribe, nEmbed) {
   const [pin, pout] = PRICE[cloudPrefs().tagModel] || PRICE['claude-haiku-5-5'];
-  const claude = nDescribe * ((262 + 80) * pin + 70 * pout) / 1e6;
+  const claude = customVision() ? 0 : nDescribe * ((262 + 80) * pin + 70 * pout) / 1e6;
   const voyage = nEmbed * (SIDE * 384 / 560) * VOYAGE.price / 1e6;
   return claude + voyage;
 }
 export const usd = (x) => (x < 0.01 ? '< $0' + DEC + '01' : '$' + x.toFixed(2).replace('.', DEC));
 
 const inApp = () => typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
-async function post(url, headers, body) {
+async function post(url, headers, body, service) {
+  const init = { method: 'POST', headers, body: JSON.stringify(body) };
+  if (service) Object.assign(init, { redirect: 'error', signal: AbortSignal.timeout(120000) });
   let r;
   if (inApp()) {
     const { fetch: tfetch } = await import('@tauri-apps/plugin-http');
-    r = await tfetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
-  } else r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    r = await tfetch(url, service ? { ...init, maxRedirections: 0 } : init);
+  } else r = await fetch(url, init);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = (j.error && (j.error.message || j.error)) || j.detail || 'HTTP ' + r.status;
     // which service said it, and its own reason — «ключ не подошёл» alone did not say which key (bug #110)
-    const who = /voyageai/.test(url) ? 'Voyage' : 'Anthropic';
+    const who = service || (/voyageai/.test(url) ? 'Voyage' : 'Anthropic');
     const why = r.status === 401 || r.status === 403 ? `ключ не подошёл (${String(msg).slice(0, 140)})` : r.status === 429 ? 'слишком много запросов — продолжу через минуту' : r.status === 402 ? 'на счёте закончились деньги' : String(msg);
     const e = new Error(who + ': ' + why);
     e.status = r.status;
@@ -80,17 +89,30 @@ export async function smallCopy(it) {
 }
 
 // in the interface's language: an English interface gets English descriptions and tags (they are searched in it)
-const SYSTEM = () => `Ты подписываешь референсы дизайнера, чтобы он находил их поиском своими словами.
+const SYSTEM = (name = true) => `Ты подписываешь референсы дизайнера, чтобы он находил их поиском своими словами.
 Для каждой картинки дай:
 - "desc": одно-два предложения ${OUT()} — что изображено: предметы, люди и что они делают, цвета (в том числе волос,
   одежды, фона), материал, техника и стиль (3D-рендер, фото, иллюстрация, интерфейс, иконка, типографика, плакат…).
 - "tags": 3–6 коротких тегов ${OUT()} в нижнем регистре: главные предметы и стиль (${lang === 'en' ? '«headphones», «3d render», «blue hair»' : '«наушники», «3d-рендер», «голубые волосы»'}). Без общих слов вроде «картинка», «изображение», «дизайн».
-- "name": короткое название файла по-английски, 2–5 слов, каждое с большой буквы, без знаков препинания и без слов
-  «Image», «Picture», «Photo of» — по главному предмету и стилю («Blue Haired Girl Render», «Brutalist Concrete Stairs»).
-Ответ — только JSON: {"items":[{"n":1,"desc":"…","tags":["…"],"name":"…"}]}`;
+${name ? '- "name": короткое название файла по-английски, 2–5 слов, каждое с большой буквы, без знаков препинания и без слов «Image», «Picture», «Photo of» — по главному предмету и стилю («Blue Haired Girl Render», «Brutalist Concrete Stairs»).' : ''}
+Ответ — только JSON: {"items":[{"n":1,"desc":"…","tags":["…"]${name ? ',"name":"…"' : ''}}]}`;
 
-// → [{ desc, tags }] in the order of the pictures, and the tokens used
+// → [{ desc, tags, name }] in the order of the pictures
 export async function describe(pics) {
+  const config = cloudPrefs();
+  if (config.provider === 'compatible') {
+    const out = [];
+    for (const picture of pics) {
+      const { url, headers, body } = visionRequest(config, picture, SYSTEM(false));
+      const j = await post(url, headers, body, 'OpenAI-compatible API');
+      const [item] = visionItems(j.choices?.[0]?.message?.content);
+      if (!item || typeof item.desc !== 'string' || !item.desc.trim() || !Array.isArray(item.tags)) {
+        throw new Error('Модель не вернула описание и теги в JSON');
+      }
+      out.push(description(item, false));
+    }
+    return out;
+  }
   const key = claudeKey();
   if (!key) throw Object.assign(new Error('нет ключа Anthropic'), { status: 401 });
   const content = [];
@@ -105,14 +127,13 @@ export async function describe(pics) {
   headers['anthropic-dangerous-direct-browser-access'] = 'true';
   const j = await post('https://api.anthropic.com/v1/messages', headers, { model: cloudPrefs().tagModel, max_tokens: 200 + pics.length * 160, system: SYSTEM(), messages: [{ role: 'user', content }] });
   const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
-  const m = text.match(/\{[\s\S]*\}/);
-  let items = [];
-  try { items = JSON.parse(m ? m[0] : '{}').items || []; } catch (e) { /* answered badly: described nothing */ }
-  return pics.map((_, i) => {
-    const x = items.find((y) => +y.n === i + 1) || items[i] || {};
-    const tags = (Array.isArray(x.tags) ? x.tags : []).map((t) => String(t).toLowerCase().replace(/^#/, '').trim()).filter((t) => t && t.length < 40).slice(0, 6);
-    return { desc: String(x.desc || '').slice(0, 400), tags, name: cleanName(x.name) };
-  });
+  const items = visionItems(text);
+  return pics.map((_, i) => description(items.find((y) => +y.n === i + 1) || items[i] || {}, true));
+}
+
+function description(x, name) {
+  const tags = (Array.isArray(x.tags) ? x.tags : []).map((t) => String(t).toLowerCase().replace(/^#/, '').trim()).filter((t) => t && t.length < 40).slice(0, 6);
+  return { desc: String(x.desc || '').slice(0, 400), tags, name: name ? cleanName(x.name) : '' };
 }
 
 // an AI name as a file name: Latin words, Title Case, no punctuation, at most 60 characters

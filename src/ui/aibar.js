@@ -5,7 +5,7 @@
 // «ИИ готов» for a few seconds and goes; an error stays with «Повторить».
 import { AI, onAi, setPaused, turnOn, aiOn, approveCloud, declineCloud, clearAiError } from '../lib/ai.js';
 import { S } from '../state.js';
-import { cloudPrefs, hasVoyage, usd } from '../lib/aicloud.js';
+import { cloudPrefs, customVision, hasVoyage, usd, visionEndpoint } from '../lib/aicloud.js';
 import { ic } from './icons.js';
 import { pixGrid } from './pixload.js';
 import { plural } from '../util.js';
@@ -27,13 +27,13 @@ function stepList() {
   const ready = AI.status === 'ready', all = AI.done + AI.todo;
   const api = AI.device === 'api';
   const dev = AI.device === 'webgpu' ? 'на видеокарте' : AI.device ? 'на процессоре' : '';
-  const apiName = () => cloudPrefs().tagModel.replace(/^claude-/, '').replace(/-(\d)-(\d)$/, ' $1.$2').replace(/^./, (c) => c.toUpperCase()) + (hasVoyage() ? ' + Voyage' : '');
+  const apiName = () => (customVision() ? cloudPrefs().visionModel : cloudPrefs().tagModel.replace(/^claude-/, '').replace(/-(\d)-(\d)$/, ' $1.$2').replace(/^./, (c) => c.toUpperCase())) + (hasVoyage() ? ' + Voyage' : '');
   const model = AI.status === 'download' ? ['run', `скачиваю · ${mb(AI.got)} из ${mb(AI.total)} МБ`]
     : AI.status === 'loading' ? ['run', 'запускаю']
     : AI.status === 'error' ? ['err', AI.error || 'ошибка']
     : ready ? ['done', api ? 'API · ' + apiName() : 'SigLIP 2 ' + dev] : ['wait', 'выключен'];
   let study = !ready ? ['wait', 'после запуска']
-    : AI.confirm ? ['pause', `ждёт «Начать» · ≈ ${usd(AI.confirm.usd)}`]
+    : AI.confirm ? ['pause', AI.confirm.endpoint ? 'ждёт подтверждения отправки' : `ждёт «Начать» · ≈ ${usd(AI.confirm.usd)}`]
     : AI.todo > 0 ? [AI.paused ? 'pause' : 'run', `${AI.done} из ${all}${AI.paused ? ' · пауза' : AI.rate ? ' · ' + eta(AI.rate * AI.todo) : ''}`]
     : ['done', `${AI.done} ${plural(AI.done, ['картинка', 'картинки', 'картинок'])}`];
   let tags = AI.phase === 'words' ? ['run', `словарь · ${AI.tagging} из ${AI.tagTotal}`]
@@ -93,7 +93,9 @@ function render() {
   } else if (AI.status === 'ready' && AI.confirm) {
     // a pass through the API costs money: it starts when the person agrees to the estimate
     const c = AI.confirm;
-    body = `ИИ через API: ${c.n} ${plural(c.n, ['картинка', 'картинки', 'картинок'])} ≈ ${usd(c.usd)}`;
+    body = c.endpoint
+      ? `Отправить миниатюры (${c.descriptions}) на ${visionEndpoint(c.endpoint).host}?`
+      : `ИИ через API: ${c.n} ${plural(c.n, ['картинка', 'картинки', 'картинок'])} ≈ ${usd(c.usd)}`;
     a = 'confirm'; kind = 'pause';
     el.style.setProperty('--p', '0');
   } else if (AI.status === 'ready' && AI.phase) {
@@ -133,7 +135,10 @@ function render() {
     act.innerHTML = a === 'confirm' ? '<button type="button" data-ai="no">Не сейчас</button><button type="button" class="pri" data-ai="ok">Начать</button>'
       : a ? `<button type="button" data-ai="${a}">${a === 'retry' ? 'Повторить' : a === 'go' ? 'Продолжить' : a === 'ack' ? 'Понятно' : 'Пауза'}</button>` : '';
   }
-  el.title = AI.confirm ? 'В облако уходят уменьшенные копии картинок (512 px), оплата за каждую — один раз. Сумма примерная.' : AI.status === 'ready' ? 'Oddments один раз изучает каждую картинку, чтобы находить её по смыслу. Это идёт в фоне и не мешает работе.' : '';
+  el.title = AI.confirm?.endpoint
+    ? AI.confirm.endpoint + ' · ' + (AI.confirm.usd ? `Voyage ≈ ${usd(AI.confirm.usd)}` : 'Стоимость зависит от провайдера.')
+    : AI.confirm ? 'В облако уходят уменьшенные копии картинок (512 px), оплата за каждую — один раз. Сумма примерная.'
+      : AI.status === 'ready' ? 'Oddments один раз изучает каждую картинку, чтобы находить её по смыслу. Это идёт в фоне и не мешает работе.' : '';
   el.classList.toggle('err', kind === 'err');
   el.classList.toggle('fin', kind === 'done');
   el.classList.add('on');

@@ -2,6 +2,12 @@
 
 # Changelog
 
+## 1.3.0 — 7 December 2026
+
+- Use an OpenAI-compatible API for image descriptions and tags. Set a base URL, a vision model ID, and an API key if required.
+- Browser extension 1.9.0 saves supported X videos to Oddments as MP4 with sound. After starting playback, click “To Oddments” on the video. Area recording remains available.
+- The local AI worker stops if model initialization fails, releasing any partially loaded model.
+
 ## 1.2.0 — 27 November 2026
 
 - Saved links show a cover and the site's icon. Collections remember their view and can open as a list with previews.

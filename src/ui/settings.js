@@ -210,15 +210,26 @@ export function openSettings(section) {
     <!-- the product's own links come first: AI search, Blender and the add-ons, then the look -->
     ${LITE ? '' : `    <div class="sgrp">ИИ</div>
     <div class="srow col"><span>Поиск по смыслу («рука с наушниками», «персонаж с голубыми волосами»), ИИ-теги и сортировка «По смыслу».</span>
-      <select id="sAiEng" aria-label="Где работает ИИ"><option value="local">На компьютере — бесплатно, без интернета</option><option value="api">Через API — Claude и Voyage, платно</option></select>
+      <select id="sAiEng" aria-label="Где работает ИИ"><option value="local">На компьютере — бесплатно, без интернета</option><option value="api">Через API</option></select>
       <span class="snote" id="sAiNote"></span>
       <code class="path" id="sAiSt">…</code>
       <div class="int-acts"><button class="ibtn" id="sAiOn">Включить</button><button class="ibtn" id="sAiPause" hidden>Пауза</button><button class="ibtn" id="sAiTest" hidden>Проверить ИИ</button><button class="ibtn" id="sAiDel" hidden>Удалить модель</button></div>
       <code class="path" id="sAiRep" hidden></code></div>
-    <div class="srow col" id="sAiApi"><span>Claude описывает каждую картинку и ставит теги — модель:</span>
-      <select id="sAcModel" aria-label="Модель для тегов"></select>
-      <label class="srow-in"><input type="checkbox" id="sAiName" ${s.aiAutoName ? 'checked' : ''}> Называть по-английски картинки с именами вроде IMG_2034, Screenshot, Снимок экрана — Claude даёт имя вместе с описанием, без доплаты; остальные — F2 › «Названия от ИИ»</label>
-      <span>Ключ Voyage (voyageai.com › API keys) — поиск и сортировка по смыслу через API. Без него поиск идёт по описаниям Claude.</span>
+    <div class="srow col" id="sAiApi">
+      <span>Описания и теги</span>
+      <select id="sAiProvider" aria-label="Провайдер описаний"><option value="claude">Claude</option><option value="compatible">OpenAI-совместимый API</option></select>
+      <div class="srow col" id="sClaudeVision">
+        <select id="sAcModel" aria-label="Модель для тегов"></select>
+        <label class="srow-in"><input type="checkbox" id="sAiName" ${s.aiAutoName ? 'checked' : ''}> Называть по-английски картинки с именами вроде IMG_2034, Screenshot, Снимок экрана — Claude даёт имя вместе с описанием, без доплаты; остальные — F2 › «Названия от ИИ»</label>
+      </div>
+      <div class="srow col vision-fields" id="sCustomVision" hidden>
+        <label for="sVisionBase">Адрес API</label><input id="sVisionBase" type="url" placeholder="http://localhost:11434/v1" spellcheck="false">
+        <label for="sVisionModel">Модель с поддержкой изображений</label><input id="sVisionModel" type="text" spellcheck="false">
+        <label for="sVisionKey">Ключ API (если нужен)</label><input id="sVisionKey" type="password" autocomplete="off">
+        <button type="button" class="ibtn" id="sVisionSave">Сохранить настройки API</button>
+        <small id="sVisionStatus" role="status"></small>
+      </div>
+      <span>Ключ Voyage (voyageai.com › API keys) — поиск и сортировка по смыслу через API. Без него поиск идёт по описаниям.</span>
       <div class="keyf" id="sVoKey"></div></div>
     <div class="sgrp">Текст на картинках</div>
     <div class="srow col"><span>Oddments читает текст на скриншотах, постерах и экранах приложений — картинку находит поиск по написанному на ней, текст можно скопировать. На компьютере, без интернета; модель — ${OCR_MB} МБ, скачивается один раз.</span>
@@ -427,6 +438,10 @@ ${LITE ? `    <div class="sgrp">Библиотека</div>
     const eng = $('#sAiEng'), note = $('#sAiNote'), vo = $('#sVoKey'), tm = $('#sAcModel');
     tm.innerHTML = ac.TAG_MODELS.map((x) => `<option value="${x.id}">${esc(x.label)}</option>`).join('');
     const cp = ac.cloudPrefs();
+    const provider = $('#sAiProvider'), vb = $('#sVisionBase'), vm = $('#sVisionModel'), vk = $('#sVisionKey'), vs = $('#sVisionStatus');
+    provider.value = cp.provider;
+    syncSelect(provider);
+    vb.value = cp.visionBase; vm.value = cp.visionModel; vk.value = cp.visionKey;
     tm.value = cp.tagModel;
     syncSelect(tm);
     import('./keyfield.js').then((kf) => kf.mountKeyField(vo, {
@@ -438,12 +453,32 @@ ${LITE ? `    <div class="sgrp">Библиотека</div>
       eng.value = ai.aiEngine();
       syncSelect(eng);
       $('#sAiApi').hidden = !api;
+      $('#sClaudeVision').hidden = provider.value !== 'claude';
+      $('#sCustomVision').hidden = provider.value !== 'compatible';
       note.textContent = api
-        ? `В облако уходят уменьшенные копии картинок (512 px), не оригиналы. Оплата один раз за картинку: ≈ ${ac.usd(ac.estimate(1000, ac.hasVoyage() ? 1000 : 0))} за 1000 картинок с выбранной моделью. Перед большим проходом Oddments покажет сумму и спросит.`
+        ? ac.customVision()
+          ? 'Oddments отправляет миниатюры (до 512 px) на указанный сервер после подтверждения. Стоимость зависит от провайдера.'
+          : `В облако уходят уменьшенные копии картинок (512 px), не оригиналы. Оплата один раз за картинку: ≈ ${ac.usd(ac.estimate(1000, ac.hasVoyage() ? 1000 : 0))} за 1000 картинок с выбранной моделью. Перед большим проходом Oddments покажет сумму и спросит.`
         : `Модель, которая понимает картинки (SigLIP 2, около ${AI_MB} МБ), скачивается один раз, потом работает без интернета и бесплатно.`;
     };
     showEng();
     eng.onchange = async () => { await ai.setEngine(eng.value); showEng(); show(); };
+    provider.onchange = async () => {
+      if (ai.aiOn()) await ai.turnOff();
+      ac.setCloudPrefs({ provider: provider.value });
+      vs.textContent = '';
+      showEng(); show();
+    };
+    $('#sVisionSave').onclick = async () => {
+      const visionBase = vb.value.trim(), visionModel = vm.value.trim(), visionKey = vk.value.trim();
+      const url = ac.visionEndpoint(visionBase);
+      if (!url) { vs.textContent = 'Укажите адрес API с http:// или https://'; vb.focus(); return; }
+      if (!visionModel) { vs.textContent = 'Укажите модель с поддержкой изображений'; vm.focus(); return; }
+      if (ai.aiOn()) await ai.turnOff();
+      ac.setCloudPrefs({ visionBase, visionModel, visionKey });
+      vs.textContent = 'Настройки сохранены. Чтобы начать, включите ИИ.';
+      showEng(); show();
+    };
     tm.onchange = () => { ac.setCloudPrefs({ tagModel: tm.value }); showEng(); };
     const dev = () => (ai.AI.device === 'webgpu' ? 'видеокарта' : 'процессор');
     const show = () => {
@@ -452,7 +487,7 @@ ${LITE ? `    <div class="sgrp">Библиотека</div>
       st.textContent = A.status === 'download' ? `Скачиваю модель: ${Math.round(A.got / 1e6)} из ${Math.round(A.total / 1e6)} МБ`
         : A.status === 'loading' ? 'Запускаю…'
         : A.status === 'error' ? 'Ошибка: ' + A.error
-        : A.status === 'ready' && A.confirm ? `Ждёт «Начать» в плашке ИИ: ${A.confirm.n} картинок ≈ ${ac.usd(A.confirm.usd)}`
+        : A.status === 'ready' && A.confirm ? A.confirm.endpoint ? 'Закройте настройки и нажмите «Начать» в плашке ИИ.' : `Ждёт «Начать» в плашке ИИ: ${A.confirm.n} картинок ≈ ${ac.usd(A.confirm.usd)}`
         : A.status === 'ready' ? `Включён · ${A.device === 'api' ? 'через API' : dev()} · изучено ${A.done} из ${A.done + A.todo}${A.paused && A.todo ? ' · на паузе' : ''}`
         : 'Выключен';
       $('#sAiOn').textContent = on ? 'Выключить' : 'Включить';
@@ -477,7 +512,7 @@ ${LITE ? `    <div class="sgrp">Библиотека</div>
         `ИИ-теги есть у ${r.tagged}${r.engine === 'api' ? ` · описаний: ${r.described}` : ''}`,
       ];
       if (r.ms) lines.push(`Тестовый запрос «предмет на фоне»: ${r.ms} мс · ближе всего «${r.bestName}» (${String(r.best).replace('.', DEC)}; у этой модели подходящие картинки обычно 0,05–0,18 — важно не само число, а насколько картинка выделяется среди остальных)`);
-      else if (r.status === 'ready' && r.engine === 'api') lines.push('Поиск идёт по описаниям Claude (ключа Voyage нет)');
+      else if (r.status === 'ready' && r.engine === 'api') lines.push('Поиск идёт по описаниям (ключа Voyage нет)');
       if (r.error) lines.push('Последняя ошибка: ' + r.error);
       rep.textContent = lines.join('\n');
     };

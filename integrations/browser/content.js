@@ -158,6 +158,9 @@
       fetch(msg.url).then((r) => r.blob()).then((b) => new Promise((res) => { const f = new FileReader(); f.onload = () => res(f.result); f.readAsDataURL(b); }))
         .then((data) => reply({ data }), () => reply({}));
       return true;
+    } else if (msg.t === 'xVideoSource') {
+      const videos = xSite && msg.src ? [...document.querySelectorAll('video')].filter((v) => (v.currentSrc || v.src) === msg.src) : [];
+      reply(videos.length === 1 ? xVideoSource(videos[0]) : null);
     } else if (msg.t === 'pickArea') { pickArea(msg.label, { video: !!msg.video }).then(reply); return true; }
     else if (msg.t === 'recLocal') { recLocal(msg).then(reply, (e) => reply({ error: (e && e.message) || String(e) })); return true; }
     else if (msg.t === 'recUi') { recUi(msg); reply(true); }
@@ -214,9 +217,20 @@
   const altOf = (el) => (el.closest && el.closest('img') && el.closest('img').alt) || document.title;
 
   /* ---------- Alt+click on a video ---------- */
-  // A <video> with a file (src http…) is saved as that file. Instagram, X and the like play from Media Source (blob:),
-  // there is no file to take: Alt+click saves the current frame + a link card to the post, Alt+Shift+click records the
-  // video while it plays (to its end, at most 60 s; Alt+click again stops) as WebM. One video per press — no crawling.
+  // A <video> with a file (src http…) is saved as that file. Supported streams are saved from their media URLs.
+  // Alt+Shift+click records the playing video (up to 60 s); Alt+click again stops it.
+  const xSite = /(^|\.)(x|twitter)\.com$/i.test(location.hostname);
+  function xMediaPrefix(v) {
+    return v.poster.match(/^https:\/\/pbs\.twimg\.com\/(amplify_video|ext_tw_video)_thumb\/(\d+)\//)?.slice(1).join('/') || '';
+  }
+  function xVideoSource(v) {
+    const prefix = xMediaPrefix(v);
+    const base = `https://video.twimg.com/${prefix}/pl/`;
+    // A feed can have multiple videos loading at once. The poster identifies the one under the pointer.
+    const hls = prefix && performance.getEntriesByType('resource').findLast(({ name }) =>
+      name.startsWith(base) && /^[\w-]+\.m3u8(?:\?|$)/.test(name.slice(base.length)))?.name;
+    return { hls, page: postOf(v), title: document.title };
+  }
   function videoUnder(x, y) {
     for (const el of document.elementsFromPoint(x, y)) {
       if (el === host) continue;
@@ -325,6 +339,7 @@
     }
     const link = postOf(v), title = document.title;
     if (record) return recordVideo(v, link, title);
+    if (xSite) return send({ t: 'saveXVideo', ...xVideoSource(v) });
     // Pinterest and Instagram play a stream (blob:), but the video itself can be had: Pinterest — the pin goes as a
     // link and Oddments downloads its MP4; Instagram — the post's own video file, asked for as the page itself does
     if (/(^|\.)pinterest\./i.test(location.hostname)) {
@@ -379,38 +394,44 @@
   }
 
   /* ---------- hover button ---------- */
-  let hovImg = null, hideT = null;
+  let hovMedia = null, hideT = null;
   // Vimeo players embedded in the page (Behance animations): their hover button and Alt+click live in the player's
   // own frame (embed.js) — the pointer over an iframe never reaches this page; here only the gallery lists them
   const VIMEO = /^https:\/\/player\.vimeo\.com\/video\/\d+/i;
   const isEmbed = (el) => el && el.tagName === 'IFRAME' && VIMEO.test(el.src);
+  const hideHover = () => { $('.hov').classList.remove('on'); hovMedia = null; };
   addEventListener('mouseover', (e) => {
-    if (!alive || !prefs.hoverBtn || recording) return;
-    const img = e.target.closest && e.target.closest('img');
-    if (!img || img === hovImg) return;
-    const r = img.getBoundingClientRect();
+    if (!alive || !prefs.hoverBtn || recording || e.target === host) return;
+    const video = xSite && videoUnder(e.clientX, e.clientY);
+    const media = video && xMediaPrefix(video) ? video : e.target.closest?.('img');
+    if (!media) return;
+    if (media === hovMedia) { clearTimeout(hideT); return; }
+    const r = media.getBoundingClientRect();
     if (r.width < 140 || r.height < 110) return;
-    hovImg = img;
+    clearTimeout(hideT);
+    hovMedia = media;
     mount();
     const b = $('.hov');
     b.style.left = Math.max(4, r.left + 10) + 'px';
     b.style.top = Math.max(4, r.top + 10) + 'px';
     b.classList.add('on');
-    clearTimeout(hideT);
   }, { passive: true });
   addEventListener('mouseout', (e) => {
-    if (!hovImg || e.target !== hovImg) return;
-    hideT = setTimeout(() => { $('.hov').classList.remove('on'); hovImg = null; }, 260);
+    if (!hovMedia || (hovMedia.tagName !== 'VIDEO' && e.target !== hovMedia)) return;
+    clearTimeout(hideT);
+    hideT = setTimeout(hideHover, 260);
   }, { passive: true });
-  addEventListener('scroll', () => { $('.hov').classList.remove('on'); hovImg = null; }, { passive: true, capture: true });
+  addEventListener('scroll', hideHover, { passive: true, capture: true });
   $('.hov').addEventListener('mouseenter', () => clearTimeout(hideT));
-  $('.hov').addEventListener('mouseleave', () => { $('.hov').classList.remove('on'); hovImg = null; });
+  $('.hov').addEventListener('mouseleave', hideHover);
   $('.hov').addEventListener('click', (e) => {
     e.preventDefault(); e.stopPropagation();
-    if (!hovImg) return;
+    const media = hovMedia;
+    if (!media) return;
+    hideHover();
+    if (media.tagName === 'VIDEO') return saveVideo(media, false);
     toast(T('Сохраняю…'), 'busy');
-    send({ t: 'saveFile', url: bestOf(hovImg), page: location.href, alt: hovImg.alt || document.title });
-    $('.hov').classList.remove('on');
+    send({ t: 'saveFile', url: bestOf(media), page: location.href, alt: media.alt || document.title });
   });
 
   /* ---------- drag to the dock ---------- */
@@ -634,8 +655,12 @@
   // without sound (Gecko's screen sharing has none). The file goes to the extension (recFile) and on to Oddments.
   let localRec = null;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  async function recLocal({ max = 300000, name, page }) {
-    if (localRec) { localRec.control('stop'); return { ok: true }; } // the same command again stops
+  async function recLocal({ max = 300000, name, page, stopExisting = true }) {
+    if (localRec) {
+      if (!stopExisting) return { error: T('Сначала остановите текущую запись') };
+      localRec.control('stop');
+      return { ok: true };
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return { error: T('Этот браузер не умеет записывать экран') };
     const rect = await pickArea(T('Выделите область для видео · Esc — отмена'), { video: true });
     if (!rect) return { ok: true }; // cancelled

@@ -8,6 +8,7 @@
 
 import './i18n.js';
 import { muxAV, pinterestHls } from './fmp4.js';
+import { xVideoMp4 } from './xvideo.js';
 
 const PORTS = [47215, 47216, 47217, 47218, 47219];
 const VIDEO_URLS = [
@@ -220,11 +221,16 @@ const offOpen = () => (chrome.offscreen ? chrome.offscreen.hasDocument() : Promi
 const recState = async () => ((await offOpen()) ? (await toOff({ t: 'recState' }).catch(() => null)) || { on: false } : { on: false });
 const closeOff = () => (chrome.offscreen ? chrome.offscreen.closeDocument().catch(() => {}) : Promise.resolve());
 
-async function recordArea(tab) {
-  if ((await recState()).on) { await toOff({ t: 'recCtl', do: 'stop' }); return null; } // the same command again stops
+async function recordArea(tab, { stopExisting = true, fromPage = false } = {}) {
+  if ((await recState()).on) {
+    if (!stopExisting) throw new PerchError(T('Сначала остановите текущую запись'));
+    await toOff({ t: 'recCtl', do: 'stop' });
+    return null;
+  }
   const name = T('Видео {site} {time}', { site: hostOf(tab.url), time: stamp() });
-  if (!chrome.tabCapture || !chrome.offscreen) {
-    const r = await ask(tab, { t: 'recLocal', max: MAX_REC, name, page: tab.url });
+  // An in-page button doesn't grant Chromium's tabCapture permission. The screen picker asks on «Start recording».
+  if (fromPage || !chrome.tabCapture || !chrome.offscreen) {
+    const r = await ask(tab, { t: 'recLocal', max: MAX_REC, name, page: tab.url, stopExisting });
     if (r === undefined) throw new PerchError(T('Здесь браузер не даёт записывать — откройте обычную страницу сайта'));
     if (r && r.error) throw new PerchError(r.error);
     return null; // the toast comes with the file
@@ -291,6 +297,26 @@ async function say(tab, text, kind = 'ok') {
 const failed = (tab, e) => say(tab, e instanceof PerchError ? e.message : T('Не получилось: ') + ((e && e.message) || e), 'err');
 async function run(tab, job, okText) {
   try { const r = await job(); if (r !== null) await say(tab, okText(r)); } catch (e) { await failed(tab, e); }
+}
+
+const isX = (url) => /(^|\.)(x|twitter)\.com$/i.test(hostOf(url));
+const savingX = new Set();
+async function saveXVideo(tab, source, fromPage = false) {
+  if (savingX.has(tab.id)) return null;
+  savingX.add(tab.id);
+  try {
+    let mp4;
+    if (source?.hls) {
+      await say(tab, T('Сохраняю видео…'), 'busy');
+      try { mp4 = await xVideoMp4(source.hls); } catch (e) {
+        await say(tab, T('Поток не сохранился. Можно записать область.'), 'err');
+      }
+    }
+    if (!mp4) return await recordArea(tab, { stopExisting: false, fromPage });
+    const name = cleanName(source.title || tab.title || 'X').slice(0, 100).trimEnd() + '.mp4';
+    await sendBlob(new Blob([mp4], { type: 'video/mp4' }), name, isX(source.page) ? source.page : tab.url);
+    return name;
+  } finally { savingX.delete(tab.id); }
 }
 
 async function saveMany(tab, items) {
@@ -765,8 +791,13 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       return saveFile((best && best.url) || info.srcUrl, page, tab.title);
     }, (n) => T('В Oddments: ') + n);
     case 'video': return run(tab, async () => {
+      const noFile = !info.srcUrl || /^blob:/i.test(info.srcUrl);
+      if (noFile && isX(page)) {
+        const source = info.srcUrl ? await ask(tab, { t: 'xVideoSource', src: info.srcUrl }) : null;
+        return saveXVideo(tab, source);
+      }
       const v = videoOf(page);
-      if (v || !info.srcUrl || /^blob:/i.test(info.srcUrl)) return saveLink(v ? v.url : page, tab.title, tab);
+      if (v || noFile) return saveLink(v ? v.url : page, tab.title, tab);
       return saveFile(info.srcUrl, page, tab.title);
     }, (n) => T('В Oddments: ') + n);
     case 'link': return run(tab, () => (KNOWN.test(nameFromUrl(info.linkUrl)) ? saveFile(info.linkUrl, page) : saveLink(info.linkUrl, info.selectionText || info.linkText || '')), (n) => T('В Oddments: ') + n);
@@ -808,6 +839,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       case 'status': return status();
       case 'prefs': return prefs();
       case 'saveFile': return run(tab, () => saveFile(msg.url, msg.page || (tab && tab.url), msg.alt, msg.name), (n) => T('В Oddments: ') + n);
+      case 'saveXVideo':
+        if (tab && isX(tab.url)) return run(tab, () => saveXVideo(tab, msg, true), (n) => T('В Oddments: ') + n);
+        return;
       case 'saveLink': return run(tab, () => saveLink(msg.url, msg.title, tab), (n) => T('В Oddments: ') + n);
       // «Забрать блок» (block.js): the window's picture for its shot, its fonts, the finished file
       case 'blockCapture': try { return { data: await captureFor(tab) }; } catch (e) { return { error: (e && e.message) || String(e) }; }
